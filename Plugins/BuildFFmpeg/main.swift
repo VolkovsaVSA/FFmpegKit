@@ -353,22 +353,6 @@ class BaseBuild {
     init(library: Library) {
         self.library = library
         directoryURL = URL.currentDirectory + "\(library.rawValue)-\(library.version)"
-        if !FileManager.default.fileExists(atPath: directoryURL.path) {
-            var arguments = ["clone", "--recurse-submodules"]
-            if !BaseBuild.gitCloneAll {
-                arguments.append(contentsOf: ["--depth", "1"])
-            }
-            arguments.append(contentsOf: ["--branch", library.version, library.url, directoryURL.path])
-            try! Utility.launch(path: "/usr/bin/git", arguments: arguments)
-        }
-        let patch = URL.currentDirectory + "../Plugins/BuildFFmpeg/patch/\(library.rawValue)"
-        if FileManager.default.fileExists(atPath: patch.path) {
-            _ = try? Utility.launch(path: "/usr/bin/git", arguments: ["stash"], currentDirectoryURL: directoryURL)
-            let fileNames = try! FileManager.default.contentsOfDirectory(atPath: patch.path).sorted()
-            for fileName in fileNames {
-                _ = try? Utility.launch(path: "/usr/bin/git", arguments: ["apply", "\((patch + fileName).path)"], currentDirectoryURL: directoryURL)
-            }
-        }
     }
 
     func platforms() -> [PlatformType] {
@@ -376,6 +360,22 @@ class BaseBuild {
     }
 
     func buildALL() throws {
+        if !FileManager.default.fileExists(atPath: directoryURL.path) {
+            var arguments = ["clone", "--recurse-submodules"]
+            if !BaseBuild.gitCloneAll {
+                arguments.append(contentsOf: ["--depth", "1"])
+            }
+            arguments.append(contentsOf: ["--branch", library.version, library.url, directoryURL.path])
+            try Utility.launch(path: "/usr/bin/git", arguments: arguments)
+        }
+        let patch = URL.currentDirectory + "../Plugins/BuildFFmpeg/patch/\(library.rawValue)"
+        if FileManager.default.fileExists(atPath: patch.path) {
+            try Utility.launch(path: "/usr/bin/git", arguments: ["stash"], currentDirectoryURL: directoryURL)
+            let fileNames = try FileManager.default.contentsOfDirectory(atPath: patch.path).sorted()
+            for fileName in fileNames {
+                try Utility.launch(path: "/usr/bin/git", arguments: ["apply", (patch + fileName).path], currentDirectoryURL: directoryURL)
+            }
+        }
         for platform in platforms() {
             for arch in platform.architectures {
                 let prefix = thinDir(platform: platform, arch: arch)
