@@ -1,0 +1,86 @@
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 329055c..7f107a4 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -747,6 +747,7 @@ TESTPROGS = seek                                                        \
+ #           async                                                       \
+ 
+ FIFO-MUXER-TESTPROGS-$(CONFIG_NETWORK)   += fifo_muxer
++TESTPROGS-$(CONFIG_HLS_DEMUXER)           += hls_segment_ranges
+ TESTPROGS-$(CONFIG_FIFO_MUXER)           += $(FIFO-MUXER-TESTPROGS-yes)
+ TESTPROGS-$(CONFIG_FFRTMPCRYPT_PROTOCOL) += rtmpdh
+ TESTPROGS-$(CONFIG_MOV_MUXER)            += movenc
+diff --git a/libavformat/tests/hls_segment_ranges.c b/libavformat/tests/hls_segment_ranges.c
+new file mode 100644
+index 0000000..abcefd5
+--- /dev/null
++++ b/libavformat/tests/hls_segment_ranges.c
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#define ff_hls_demuxer test_hls_demuxer
++#include "../hls.c"
++
++int main(void)
++{
++    AVFormatContext *ctx = avformat_alloc_context();
++    struct playlist pls = { .ctx = ctx };
++    struct segment seg = { 0 };
++    AVPacket *pkt = av_packet_alloc();
++    AVStream *audio, *video;
++
++    av_assert0(ctx && pkt);
++    av_assert0(record_segment_range(&pls, &seg, 188) == 0 && pls.ranges);
++    ctx->iformat = av_find_input_format("mpegts");
++    av_assert0(ctx->iformat);
++    /* scan_all_pmts=1 keeps NOHEADER set, even after the audio stream is known. */
++    ctx->ctx_flags |= AVFMTCTX_NOHEADER;
++    audio = avformat_new_stream(ctx, NULL);
++    av_assert0(audio);
++    audio->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
++    for (int i = 0; i < 25; i++) {
++        seg.media_start_us = i * AV_TIME_BASE;
++        pkt->pos = pls.pb.pub.pos;
++        av_assert0(record_segment_range(&pls, &seg, 188) == 0);
++        pls.pb.pub.pos += 188;
++        av_assert0(export_segment_metadata(&pls, pkt) == 0);
++        av_assert0(pls.ranges && !pls.ranges->next && !pkt->side_data_elems);
++    }
++
++    /* Audio can run ahead of a delayed video packet from the previous range. */
++    video = avformat_new_stream(ctx, NULL);
++    av_assert0(video);
++    video->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
++    video->time_base = AV_TIME_BASE_Q;
++    seg.media_start_us += AV_TIME_BASE;
++    pkt->pos = pls.pb.pub.pos;
++    av_assert0(record_segment_range(&pls, &seg, 188) == 0);
++    av_assert0(export_segment_metadata(&pls, pkt) == 0 && pls.ranges->next);
++    pkt->stream_index = video->index;
++    pkt->pts = 0;
++    pkt->pos -= 188;
++    av_assert0(export_segment_metadata(&pls, pkt) == 0 && pkt->side_data_elems);
++    pkt->pos += 188;
++    av_assert0(export_segment_metadata(&pls, pkt) == 0 && !pls.ranges->next);
++    /* A non-TS subdemuxer needs no ranges, including any created by probing. */
++    ctx->iformat = &(const AVInputFormat){ .name = "mov" };
++    av_assert0(record_segment_range(&pls, &seg, 188) == 0 && !pls.ranges);
++    av_packet_free(&pkt);
++    avformat_free_context(ctx);
++    return 0;
++}
+diff --git a/tests/fate/libavformat.mak b/tests/fate/libavformat.mak
+index d2acb4c..31ca463 100644
+--- a/tests/fate/libavformat.mak
++++ b/tests/fate/libavformat.mak
+@@ -31,6 +31,11 @@ fate-seek_utils: libavformat/tests/seek_utils$(EXESUF)
+ fate-seek_utils: CMD = run libavformat/tests/seek_utils$(EXESUF)
+ fate-seek_utils: CMP = null
+ 
++FATE_LIBAVFORMAT-$(call ALLYES, HLS_DEMUXER MPEGTS_DEMUXER) += fate-hls-segment-ranges
++fate-hls-segment-ranges: libavformat/tests/hls_segment_ranges$(EXESUF)
++fate-hls-segment-ranges: CMD = run libavformat/tests/hls_segment_ranges$(EXESUF)
++fate-hls-segment-ranges: CMP = null
++
+ FATE_LIBAVFORMAT += $(FATE_LIBAVFORMAT-yes)
+ FATE-$(CONFIG_AVFORMAT) += $(FATE_LIBAVFORMAT)
+ fate-libavformat: $(FATE_LIBAVFORMAT)

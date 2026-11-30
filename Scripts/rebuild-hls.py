@@ -5,6 +5,7 @@ Usage: python3 Scripts/rebuild-hls.py /path/to/FFmpeg-n6.1
 The regular BuildFFmpeg plugin also applies the same patch for full builds.
 """
 import argparse
+import os
 import plistlib
 import re
 import shutil
@@ -61,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-") as temp:
             version = "14.0" if variant == "maccatalyst" else versions[platform]
             target = f"{arch}-apple-{platform}{version}{suffix}"
             run("xcrun", "--sdk", sdk, "clang", "-target", target, "-isysroot", sysroot,
-                "-O3", "-fPIC", "-DHAVE_AV_CONFIG_H", "-Wno-pointer-sign",
+                "-O3", "-fPIC", f"-fmacro-prefix-map={temp}=src", "-DHAVE_AV_CONFIG_H", "-Wno-pointer-sign",
                 "-I", str(temp), "-I", str(framework / "Headers"),
                 "-I", str(root / "Sources/fftools/include"), "-I", str(source),
                 "-I", str(source / "libavformat"), "-c", str(temp / "libavformat/hls.c"),
@@ -70,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-") as temp:
             run("lipo", str(framework / "Libavformat"), "-thin", arch, "-output", str(binary))
             if "hls.o" not in run("ar", "-t", str(binary)).splitlines():
                 raise RuntimeError(f"Missing hls.o in {identifier}/{arch}")
-            run("ar", "-r", str(binary), str(temp / "hls.o"))
+            run("ar", "-r", str(binary), str(temp / "hls.o"), env={**os.environ, "ZERO_AR_DATE": "1"})
             binaries.append(str(binary))
         # Replace the framework only after all its architectures compiled.
         run("lipo", "-create", *binaries, "-output", str(temp / "patched.a"))
