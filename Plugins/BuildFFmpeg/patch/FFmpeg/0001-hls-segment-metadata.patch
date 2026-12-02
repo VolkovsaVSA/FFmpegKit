@@ -1,0 +1,240 @@
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index f5f549b..aa4eba8 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -79,12 +79,21 @@ struct segment {
+     int64_t size;
+     char *url;
+     char *key;
++    int64_t media_start_us;
+     enum KeyType key_type;
+     uint8_t iv[16];
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
+ };
+ 
++/* Segment byte ranges survive playlist reloads and demuxer read-ahead. */
++struct segment_range {
++    int64_t start_pos, end_pos, media_start_us;
++    int64_t *first_pts_us;
++    unsigned int n_streams;
++    struct segment_range *next;
++};
++
+ struct rendition;
+ 
+ enum PlaylistType {
+@@ -104,6 +113,8 @@ struct playlist {
+     uint8_t* read_buffer;
+     AVIOContext *input;
+     int input_read_done;
++    struct segment_range *ranges;
++    int64_t media_end_us; /* end of the advertised window, including an empty one */
+     AVIOContext *input_next;
+     int input_next_requested;
+     AVFormatContext *parent;
+@@ -204,6 +215,7 @@ struct variant {
+ typedef struct HLSContext {
+     AVClass *class;
+     AVFormatContext *ctx;
++    int export_segment_metadata;
+     int n_variants;
+     struct variant **variants;
+     int n_playlists;
+@@ -260,11 +272,21 @@ static void free_init_section_list(struct playlist *pls)
+     pls->n_init_sections = 0;
+ }
+ 
++static void free_segment_range(struct segment_range **entry)
++{
++    struct segment_range *next = (*entry)->next;
++    av_free((*entry)->first_pts_us);
++    av_free(*entry);
++    *entry = next;
++}
++
+ static void free_playlist_list(HLSContext *c)
+ {
+     int i;
+     for (i = 0; i < c->n_playlists; i++) {
+         struct playlist *pls = c->playlists[i];
++        while (pls->ranges)
++            free_segment_range(&pls->ranges);
+         free_segment_list(pls);
+         free_init_section_list(pls);
+         av_freep(&pls->main_streams);
+@@ -1007,6 +1029,25 @@ static int parse_playlist(HLSContext *c, const char *url,
+             }
+         }
+     }
++    if (c->export_segment_metadata && pls) {
++        int64_t media_start_us = pls->media_end_us;
++        if (prev_n_segments || media_start_us) {
++            int64_t skipped = pls->start_seq_no - prev_start_seq_no;
++            /* The durations between disjoint windows were never advertised to us. */
++            if (skipped < 0 || skipped > prev_n_segments)
++                media_start_us = AV_NOPTS_VALUE;
++            else if (skipped < prev_n_segments)
++                media_start_us = prev_segments[skipped]->media_start_us;
++        }
++        /* Include all advertised durations, even when a segment cannot be opened
++         * or expires before it is read. The byte range can outlive this window. */
++        for (int i = 0; i < pls->n_segments; i++) {
++            pls->segments[i]->media_start_us = media_start_us;
++            if (media_start_us != AV_NOPTS_VALUE)
++                media_start_us = av_sat_add64(media_start_us, pls->segments[i]->duration);
++        }
++        pls->media_end_us = media_start_us;
++    }
+     if (prev_segments) {
+         if (pls->start_seq_no > prev_start_seq_no && c->first_timestamp != AV_NOPTS_VALUE) {
+             int64_t prev_timestamp = c->first_timestamp;
+@@ -1467,6 +1508,29 @@ static int playlist_needed(struct playlist *pls)
+     return 0;
+ }
+ 
++static int record_segment_range(struct playlist *pls, const struct segment *seg, int size)
++{
++    struct segment_range **entry = &pls->ranges;
++
++    /* Probing can read segments before the subdemuxer is known. */
++    if (pls->ctx->iformat && strcmp(pls->ctx->iformat->name, "mpegts")) {
++        while (pls->ranges)
++            free_segment_range(&pls->ranges);
++        return 0;
++    }
++    while (*entry && (*entry)->media_start_us != seg->media_start_us)
++        entry = &(*entry)->next;
++    if (!*entry) {
++        *entry = av_mallocz(sizeof(**entry));
++        if (!*entry)
++            return AVERROR(ENOMEM);
++        (*entry)->media_start_us = seg->media_start_us;
++        (*entry)->start_pos = pls->pb.pub.pos;
++    }
++    (*entry)->end_pos = pls->pb.pub.pos + size;
++    return 0;
++}
++
+ static int read_data(void *opaque, uint8_t *buf, int buf_size)
+ {
+     struct playlist *v = opaque;
+@@ -1622,6 +1686,11 @@ reload:
+             intercept_id3(v, buf, buf_size, &ret);
+         }
+ 
++        if (c->export_segment_metadata) {
++            int err = record_segment_range(v, seg, ret);
++            if (err < 0)
++                return err;
++        }
+         return ret;
+     }
+     if (c->http_persistent &&
+@@ -2281,6 +2350,76 @@ static int compare_ts_with_wrapdetect(int64_t ts_a, struct playlist *pls_a,
+     return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
+ }
+ 
++/* Use the packet's byte position, not cur_seq_no: the MPEG-TS demuxer may
++ * already be reading the following segment while returning buffered packets.
++ * libavcodec copies this dictionary to AVFrame.metadata, including delayed
++ * B-frames, so renderers can recover playlist time after reordering. */
++static int export_segment_metadata(struct playlist *pls, AVPacket *pkt)
++{
++    struct segment_range *entry = pls->ranges;
++    AVStream *stream = pls->ctx->streams[pkt->stream_index];
++    AVDictionary *metadata = NULL;
++    uint8_t *data;
++    size_t size;
++    unsigned int i;
++    int ret, video;
++
++    if (pkt->pos < 0 || strcmp(pls->ctx->iformat->name, "mpegts"))
++        return 0;
++    while (entry && !(entry->start_pos <= pkt->pos && pkt->pos < entry->end_pos))
++        entry = entry->next;
++    if (!entry)
++        return 0;
++    if (entry->n_streams < pls->ctx->nb_streams) {
++        int64_t *pts = av_realloc_array(entry->first_pts_us, pls->ctx->nb_streams, sizeof(*pts));
++        if (!pts)
++            return AVERROR(ENOMEM);
++        entry->first_pts_us = pts;
++        for (i = entry->n_streams; i < pls->ctx->nb_streams; i++)
++            pts[i] = AV_NOPTS_VALUE;
++        entry->n_streams = pls->ctx->nb_streams;
++    }
++    video = stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && pkt->pts != AV_NOPTS_VALUE;
++    if (video && entry->first_pts_us[pkt->stream_index] == AV_NOPTS_VALUE)
++        entry->first_pts_us[pkt->stream_index] = av_rescale_q(pkt->pts, stream->time_base, AV_TIME_BASE_Q);
++
++    /* Per-stream byte positions advance in order. Audio-only input has no
++     * video packets left to drain from earlier ranges. */
++    for (i = 0; i < entry->n_streams; i++)
++        if (pls->ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
++            pls->ctx->streams[i]->discard != AVDISCARD_ALL && entry->first_pts_us[i] == AV_NOPTS_VALUE)
++            break;
++    if (i == entry->n_streams)
++        while (pls->ranges != entry)
++            free_segment_range(&pls->ranges);
++    if (!video)
++        return 0;
++
++    data = av_packet_get_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA, &size);
++    ret = av_packet_unpack_dictionary(data, size, &metadata);
++    if (ret < 0)
++        goto done;
++    if (entry->media_start_us == AV_NOPTS_VALUE)
++        ret = av_dict_set(&metadata, "hls_timeline_unanchored", "1", 0);
++    else
++        ret = av_dict_set_int(&metadata, "hls_segment_offset_us",
++                              av_sat_sub64(entry->media_start_us, entry->first_pts_us[pkt->stream_index]), 0);
++    if (ret < 0)
++        goto done;
++    data = av_packet_pack_dictionary(metadata, &size);
++    if (!data) {
++        ret = AVERROR(ENOMEM);
++        goto done;
++    }
++    ret = av_packet_add_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA, data, size);
++    if (ret < 0)
++        av_free(data);
++
++done:
++    av_dict_free(&metadata);
++    return ret;
++}
++
+ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2316,6 +2455,11 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                             get_timebase(pls), AV_TIME_BASE_Q);
+                 }
+ 
++                if (c->export_segment_metadata) {
++                    ret = export_segment_metadata(pls, pls->pkt);
++                    if (ret < 0)
++                        return ret;
++                }
+                 seg = current_segment(pls);
+                 if (seg && seg->key_type == KEY_SAMPLE_AES && !strstr(pls->ctx->iformat->name, "mov")) {
+                     enum AVCodecID codec_id = pls->ctx->streams[pls->pkt->stream_index]->codecpar->codec_id;
+@@ -2493,6 +2637,8 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         pb->buf_end = pb->buf_ptr = pb->buffer;
+         /* Reset the pos, to let the mpegts demuxer know we've seeked. */
+         pb->pos = 0;
++        while (pls->ranges)
++            free_segment_range(&pls->ranges);
+         /* Flush the packet queue of the subdemuxer. */
+         ff_read_frame_flush(pls->ctx);
+ 
+@@ -2557,6 +2703,8 @@ static int hls_probe(const AVProbeData *p)
+ #define OFFSET(x) offsetof(HLSContext, x)
+ #define FLAGS AV_OPT_FLAG_DECODING_PARAM
+ static const AVOption hls_options[] = {
++    {"export_segment_metadata", "Attach the EXTINF-to-video-PTS offset to MPEG-TS video packets",
++        OFFSET(export_segment_metadata), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+     {"live_start_index", "segment index to start live streams at (negative values are from the end)",
+         OFFSET(live_start_index), AV_OPT_TYPE_INT, {.i64 = -3}, INT_MIN, INT_MAX, FLAGS},
+     {"prefer_x_start", "prefer to use #EXT-X-START if it's in playlist instead of live_start_index",
